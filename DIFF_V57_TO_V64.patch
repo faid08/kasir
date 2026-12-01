@@ -1,0 +1,731 @@
+--- V57/lib/app_build_info.dart
++++ V64/lib/app_build_info.dart
+@@ -3,9 +3,9 @@
+ /// Values can still be overridden in CI with --dart-define, but every release
+ /// must also increment `version:` in pubspec.yaml so APK/AAB metadata agrees.
+ abstract final class AppBuildInfo {
+-  static const String version = String.fromEnvironment('APP_VERSION', defaultValue: '1.0.57');
+-  static const String buildNumber = String.fromEnvironment('APP_BUILD_NUMBER', defaultValue: '5831');
+-  static const String revision = String.fromEnvironment('APP_REVISION', defaultValue: 'V57-PRODUCT-IMAGE-PREVIEW-5831');
++  static const String version = String.fromEnvironment('APP_VERSION', defaultValue: '1.0.64');
++  static const String buildNumber = String.fromEnvironment('APP_BUILD_NUMBER', defaultValue: '5838');
++  static const String revision = String.fromEnvironment('APP_REVISION', defaultValue: 'V64-PRESERVE-ORIGINAL-FLOW-5838');
+ 
+   static const String appVersion = '$version+$buildNumber';
+   static const String diagnosticVersion = '$appVersion • $revision';
+--- V57/lib/repositories/local_global_sync_repository.dart
++++ V64/lib/repositories/local_global_sync_repository.dart
+@@ -19,6 +19,7 @@
+   final String entityUuid;
+   final String operation;
+   final Map<String, dynamic> payload;
++  final String? sourcePayloadJson;
+   final int priority;
+   final int retryCount;
+   // Diterbitkan dari kolom queue durable last_attempt_at, BUKAN status
+@@ -36,6 +37,7 @@
+     required this.entityUuid,
+     required this.operation,
+     required this.payload,
++    this.sourcePayloadJson,
+     required this.priority,
+     required this.retryCount,
+     this.hasPriorSendAttempt = false,
+@@ -1528,6 +1530,28 @@
+     });
+   }
+ 
++  /// Claim SALE CREATE before direct, batch or explicitly requested recovery.
++  /// Does not modify mutation ID, payload, amount, or stock.
++  Future<bool> claimSaleForSend(GlobalOutboxItem item, {
++    bool allowFreshHold = false, bool manualRecovery = false,
++  }) async {
++    if (item.entityType != 'SALE' || item.operation != 'CREATE' || item.sourcePayloadJson == null) return false;
++    final db = await _database.database;
++    final now = DateTime.now().toIso8601String();
++    final statusWhere = manualRecovery
++        ? "status IN ('pending','failed_retryable','needs_review')"
++        : "status IN ('pending','failed_retryable') "
++          "AND (next_retry_at IS NULL OR next_retry_at<=?"
++          "${allowFreshHold ? " OR (status='pending' AND retry_count=0 AND last_attempt_at IS NULL)" : ''})";
++    final count = await db.update('sync_queue', {
++      'status': 'sending', 'last_attempt_at': now, 'updated_at': now,
++    }, where: "id=? AND entity_type='SALE' AND operation='CREATE' "
++        "AND mutation_id=? AND owner_user_id=? AND device_uuid=? AND entity_uuid=? AND payload_json=? AND $statusWhere",
++      whereArgs: [item.id, item.mutationId, item.ownerUserId, item.deviceUuid,
++        item.entityUuid, item.sourcePayloadJson, if (!manualRecovery) now]);
++    return count == 1;
++  }
++
+   Future<void> markSending(Iterable<int> ids) async {
+     final list = ids.toList(growable: false);
+     if (list.isEmpty) return;
+@@ -1646,7 +1670,7 @@
+     await db.transaction((txn) async {
+       final rows = await txn.query(
+         'sync_queue',
+-        columns: ['retry_count', 'entity_uuid', 'entity_type', 'operation', 'payload_json'],
++        columns: ['retry_count', 'entity_uuid', 'entity_type', 'operation', 'payload_json', 'status'],
+         where: 'mutation_id = ?',
+         whereArgs: [mutationId],
+         limit: 1,
+@@ -1676,6 +1700,13 @@
+           committedServerSaleId > 0;
+       final isAck = baseAck || committedSaleReview;
+       final isReview = baseReview && !committedSaleReview;
++      // SALE terminal ACK/cancel must not regress after a delayed retry result.
++      // Leave every other entity's existing result handling unchanged.
++      if (entityType == 'SALE') {
++        final oldStatus = rows.first['status']?.toString();
++        if (oldStatus == 'acknowledged' || oldStatus == 'cancelled') return;
++        if (oldStatus == 'needs_review' && !isAck) return;
++      }
+ 
+       // Task 11D: DISSOLVE adalah intent terminal. Build/server lama dapat
+       // menolak mutation offline hanya karena expected_revision di SQLite
+@@ -5710,7 +5741,7 @@
+ 
+   static const credentialBlockedPrefix = 'SYNC_CREDENTIAL_BLOCKED:';
+ 
+-  Future<void> markCredentialBlocked(Iterable<GlobalOutboxItem> items, String reason) async {
++  Future<void> markCredentialBlocked(Iterable<GlobalOutboxItem> items, String reason, {bool includeSendingSale = false}) async {
+     final list = items.toList(growable: false);
+     if (list.isEmpty) return;
+     final db = await _database.database;
+@@ -5718,7 +5749,7 @@
+     final message = '$credentialBlockedPrefix $reason';
+     await db.transaction((txn) async {
+       for (final item in list) {
+-        await txn.update(
++        final changed = await txn.update(
+           'sync_queue',
+           {
+             'status': 'needs_review',
+@@ -5726,9 +5757,13 @@
+             'next_retry_at': null,
+             'updated_at': now,
+           },
+-          where: 'mutation_id = ?',
++          where: item.entityType != 'SALE' ? 'mutation_id = ?' :
++              (includeSendingSale
++                  ? "mutation_id = ? AND status IN ('pending','failed_retryable','sending','needs_review')"
++                  : "mutation_id = ? AND status IN ('pending','failed_retryable','needs_review')"),
+           whereArgs: [item.mutationId],
+         );
++        if (changed == 0) continue;
+         if (item.entityType == 'SHIFT') {
+           await txn.update('local_shifts', {'sync_status': 'needs_review', 'updated_at': now}, where: 'local_uuid = ?', whereArgs: [item.entityUuid]);
+         } else if (item.entityType == 'SALE') {
+@@ -6153,11 +6188,12 @@
+         AND q.mutation_id IS NOT NULL
+         AND trim(q.mutation_id)<>''
+         AND q.status IN ('pending','failed_retryable')
++        AND (q.next_retry_at IS NULL OR q.next_retry_at<=?)
+         AND s.server_transaction_id IS NULL
+         AND s.sync_status IN ('pending','failed','syncing')
+       ORDER BY q.created_at ASC, q.id ASC
+       LIMIT $wanted
+-    ''', [ownerUserId]);
++    ''', [ownerUserId, DateTime.now().toIso8601String()]);
+     return rows
+         .map((row) => (row['entity_uuid'] ?? '').toString().trim())
+         .where((uuid) => uuid.isNotEmpty)
+@@ -6189,17 +6225,19 @@
+   /// Semua entity Global Sync yang dapat berada di status `sending` sudah
+   /// menggunakan mutation UUID/idempotency guard di server (jalur ini juga
+   /// memang direplay oleh [recoverStaleSending] setelah timeout). Karena itu
+-  /// reconnect boleh membuka kembali row `sending` SEGERA dengan mutation_id
+-  /// yang sama, bukan menunggu stale window 2 menit. Ini terutama mempercepat
++  /// reconnect boleh membuka kembali row non-SALE `sending` SEGERA dengan
++  /// mutation_id yang sama. SALE memakai stale window 2 menit agar claim
++  /// pengiriman aktif tidak dibatalkan oleh event reconnect. Ini terutama mempercepat
+   /// PRODUCT_GROUP/master yang putus tepat di tengah request tanpa mengubah
+   /// urutan dependency atau business rule.
+   Future<int> recoverInterruptedSendingNow({int? ownerUserId}) async {
+     final db = await _database.database;
+     final now = DateTime.now().toIso8601String();
++    final threshold = DateTime.now().subtract(const Duration(minutes: 2)).toIso8601String();
+     final placeholders = List.filled(globalEntityTypes.length, '?').join(',');
+     return db.transaction((txn) async {
+       final ownerWhere = ownerUserId != null && ownerUserId > 0 ? ' AND owner_user_id=?' : '';
+-      final args = <Object?>[now, ...globalEntityTypes];
++      final args = <Object?>[now, ...globalEntityTypes, threshold];
+       if (ownerUserId != null && ownerUserId > 0) args.add(ownerUserId);
+       final changed = await txn.rawUpdate('''
+         UPDATE sync_queue
+@@ -6207,7 +6245,8 @@
+             next_retry_at=NULL,
+             last_error=COALESCE(last_error, 'Recovered immediately after connectivity restored'),
+             updated_at=?
+-        WHERE entity_type IN ($placeholders) AND status='sending'$ownerWhere
++        WHERE entity_type IN ($placeholders) AND status='sending'
++          AND (entity_type<>'SALE' OR last_attempt_at IS NULL OR last_attempt_at<?)$ownerWhere
+       ''', args);
+ 
+       if (changed > 0) {
+@@ -6344,6 +6383,7 @@
+   Future<int> recoverInterruptedSaleSendingNow() async {
+     final db = await _database.database;
+     final now = DateTime.now().toIso8601String();
++    final threshold = DateTime.now().subtract(const Duration(minutes: 2)).toIso8601String();
+     return db.transaction((txn) async {
+       final changed = await txn.rawUpdate('''
+         UPDATE sync_queue
+@@ -6351,7 +6391,8 @@
+             last_error=COALESCE(last_error, 'Recovered immediately after connectivity restored'),
+             updated_at=?
+         WHERE entity_type='SALE' AND status='sending'
+-      ''', [now]);
++          AND (last_attempt_at IS NULL OR last_attempt_at<?)
++      ''', [now, threshold]);
+       if (changed > 0) {
+         await txn.rawUpdate('''
+           UPDATE local_sales
+@@ -9601,7 +9642,8 @@
+     final db = await _database.database;
+     final now = DateTime.now().toIso8601String();
+     await db.transaction((txn) async {
+-      await txn.update('sync_queue', {'status': 'pending', 'next_retry_at': null, 'last_error': null, 'updated_at': now}, where: 'mutation_id = ?', whereArgs: [mutationId]);
++      final changed = await txn.update('sync_queue', {'status': 'pending', 'next_retry_at': null, 'last_error': null, 'updated_at': now}, where: "mutation_id = ? AND (entity_type<>'SALE' OR status IN ('pending','failed_retryable','needs_review'))", whereArgs: [mutationId]);
++      if (changed == 0) return;
+       await txn.update('local_financial_mutations', {'local_status': 'LOCAL_PENDING', 'conflict_json': null, 'updated_at': now}, where: 'mutation_id = ?', whereArgs: [mutationId]);
+     });
+   }
+@@ -9615,6 +9657,7 @@
+         entityUuid: row['entity_uuid']?.toString() ?? '',
+         operation: row['operation']?.toString().toUpperCase() ?? '',
+         payload: Map<String, dynamic>.from(jsonDecode(row['payload_json']?.toString() ?? '{}') as Map),
++        sourcePayloadJson: row['payload_json']?.toString(),
+         priority: _int(row['priority']),
+         retryCount: _int(row['retry_count']),
+         hasPriorSendAttempt: _int(row['retry_count']) > 0 ||
+--- V57/lib/repositories/local_sales_repository.dart
++++ V64/lib/repositories/local_sales_repository.dart
+@@ -408,10 +408,19 @@
+   /// inside the SAME SQLite transaction as SALE, stock and outbox. If any
+   /// local stock, batch, consignment or setting is unsafe/unknown, preserve
+   /// the current online-first server validation (including warehouse fallback).
+-  Future<bool> canCheckoutOfflineCashFast(Iterable<CartLine> items) async {
++  Future<bool> canCheckoutOfflineCashFast(
++    Iterable<CartLine> items, {
++    required String? customerLocalUuid,
++    required int? customerServerId,
++    required bool isCreditSale,
++  }) async {
+     try {
+       final db = await _database.database;
+       await SaleExpiryPolicy.assertCartSafe(db, items, now: DateTime.now());
++      await OfflineCashSalePolicy.assertCustomer(db,
++        localUuid: customerLocalUuid, serverId: customerServerId,
++        isCreditSale: isCreditSale,
++      );
+       await OfflineCashSalePolicy.assertItems(db, items);
+       return true;
+     } catch (error) {
+@@ -1509,12 +1518,13 @@
+   Future<void> retryNow(String localUuid) async {
+     final db = await _database.database;
+     await db.transaction((txn) async {
+-      await txn.update(
++      final changed = await txn.update(
+         'sync_queue',
+         {'status': 'pending', 'next_retry_at': null, 'last_error': null},
+-        where: 'upper(entity_type) = ? AND entity_uuid = ?',
++        where: "upper(entity_type) = ? AND entity_uuid = ? AND status IN ('pending','failed_retryable','needs_review')",
+         whereArgs: ['SALE', localUuid],
+       );
++      if (changed == 0) return;
+       await txn.update(
+         'local_sales',
+         {'sync_status': 'pending', 'last_sync_error': null, 'updated_at': DateTime.now().toIso8601String()},
+--- V57/lib/services/global_sync_coordinator.dart
++++ V64/lib/services/global_sync_coordinator.dart
+@@ -8,6 +8,7 @@
+ import '../repositories/local_global_sync_repository.dart';
+ import 'api_client.dart';
+ import 'connectivity_service.dart';
++import 'checkout_network_policy.dart';
+ import 'global_sync_credential_service.dart';
+ import 'secure_storage.dart';
+ import 'pos_interaction_gate.dart';
+@@ -218,7 +219,7 @@
+   /// Emergency checkout uses the already-confirmed offline status directly.
+   /// When status is not confirmed offline, use existing backend readiness check.
+   /// This avoids a 10-second health timeout for EVERY cash sale during an outage.
+-  Future<bool> checkoutBackendReachableNow() async {
++  Future<bool> checkoutBackendReachableNow({bool boundedCashCheckout = false}) async {
+     // SALE CREATE tidak boleh menganggap status OFFLINE lama sebagai keputusan
+     // akhir: koneksi bisa sudah pulih sebelum health timer berikutnya berjalan.
+     // SALE_EDIT dapat tersinkron lewat wake(), sementara SALE baru masuk PENDING
+@@ -227,7 +228,10 @@
+     if (!await _connectivity.hasNetworkTransport()) return false;
+     // Probe readiness diulang saat status belum ONLINE. Response 4xx bisnis
+     // bukanlah kondisi offline; seluruh validasi server tetap berlaku.
+-    return serverReachableNow();
++    final probe = serverReachableNow();
++    return boundedCashCheckout
++        ? probe.timeout(CheckoutNetworkPolicy.readOnlyBudget, onTimeout: () => false)
++        : probe;
+   }
+ 
+   Future<bool> serverReachableNow() async {
+@@ -634,7 +638,7 @@
+   /// perangkat tidak boleh checkout offline, bahkan jika tanggalnya masih aman.
+   /// Penjualan non-batch mempertahankan perilaku offline existing.
+   Future<void> assertExpirySafeBeforeCheckout(
+-    List<Map<String, dynamic>> products, {required bool requireOnline}
++    List<Map<String, dynamic>> products, {required bool requireOnline, bool boundedCashCheckout = false}
+   ) async {
+     if (products.isEmpty) return;
+     final reachable = _connectivity.isOnline || await _connectivity.checkReachability();
+@@ -677,7 +681,8 @@
+           '/sync/sales/check-expiry',
+           <String, dynamic>{'items': unique.values.toList(growable: false)},
+           token: token,
+-          timeout: const Duration(seconds: 10),
++          timeout: boundedCashCheckout
++              ? CheckoutNetworkPolicy.readOnlyBudget : const Duration(seconds: 10),
+         );
+       } finally {
+         // Dicatat juga saat HTTP gagal atau timeout (bukan hanya ketika sukses).
+@@ -711,7 +716,9 @@
+     return pushSaleNow(localUuid);
+   }
+ 
+-  Future<Map<String, dynamic>> pushSaleNow(String localUuid) async {
++  Future<Map<String, dynamic>> pushSaleNow(String localUuid, {
++    bool foregroundCheckout = false, bool boundedCashCheckout = false,
++  }) async {
+     // V4.3A: instrumen pasif per tahap. Log durasi saja (tanpa data pelanggan).
+     final ackPerf = Stopwatch()..start();
+     var lastAckStageMs = 0;
+@@ -725,7 +732,9 @@
+ 
+     // Sama dengan pola Barang: satu probe singkat SEBELUM request bisnis.
+     // Jangan masuk foundation credential/epoch/master flush pada jalur normal.
+-    final reachable = _connectivity.isOnline || await _connectivity.checkReachability();
++    final reachable = _connectivity.isOnline || await (boundedCashCheckout && foregroundCheckout
++        ? _connectivity.checkReachability().timeout(CheckoutNetworkPolicy.readOnlyBudget, onTimeout: () => false)
++        : _connectivity.checkReachability());
+     ackStage('reachability');
+     if (!reachable) {
+       return const <String, dynamic>{'status': 'offline_pending'};
+@@ -762,6 +771,13 @@
+       };
+     }
+ 
++    if (item.ownerUserId != userId) {
++      return const {'status': 'offline_pending', 'message': 'SALE menunggu sesi pemilik transaksi'};
++    }
++    if (item.status == 'sending') {
++      return const {'status': 'reconciling', 'message': 'SALE sedang dikirim oleh sinkronisasi lain'};
++    }
++
+     // Hanya Shift yang benar-benar merupakan dependency wajib sebelum SALE.
+     // Customer cepat di-resolve atomik oleh endpoint SALE dan master produk
+     // dapat di-resolve dari product/product_unit UUID oleh backend. Karena itu
+@@ -786,17 +802,26 @@
+     // di jalur checkout membuat transaksi online normal jatuh ke pending.
+     final directToken = sessionToken;
+ 
++    final markSendingPerf = Stopwatch()..start();
++    if (!await _repository.claimSaleForSend(item, allowFreshHold: foregroundCheckout)) {
++      final latest = await _repository.outboxByEntity(entityType: 'SALE', entityUuid: normalizedUuid);
++      if (latest?.status == 'acknowledged') {
++        final local = await _repository.localSaleSyncInfo(normalizedUuid);
++        return {'status': 'synced', if (local != null) ...local};
++      }
++      if (latest?.status == 'needs_review') return const {'status': 'needs_review'};
++      return const {'status': 'reconciling', 'message': 'SALE sedang diproses atau menunggu jadwal kirim'};
++    }
++    debugPrint('[POS_PERF] ack_mark_sending_ms=${markSendingPerf.elapsedMilliseconds}');
++
+     Future<Map<String, dynamic>> sendSameSale() async {
+-      final markSendingPerf = Stopwatch()..start();
+-      await _repository.markSending([item!.id]);
+-      debugPrint('[POS_PERF] ack_mark_sending_ms=${markSendingPerf.elapsedMilliseconds}');
+       final httpPerf = Stopwatch()..start();
+       try {
+         final response = await _apiClient.post(
+           '/sync/sales',
+           {'transactions': [item!.payload]},
+           token: directToken,
+-          timeout: const Duration(seconds: 15),
++          timeout: CheckoutNetworkPolicy.firstSalePostBudget,
+         );
+         final raw = response['data'];
+         final data = raw is Map ? Map<String, dynamic>.from(raw) : <String, dynamic>{};
+@@ -811,12 +836,12 @@
+       }
+     }
+ 
+-    Future<Map<String, dynamic>?> reconcileServerReceipt() async {
++    Future<Map<String, dynamic>?> reconcileServerReceipt({bool shortBudget = false}) async {
+       try {
+         final response = await _apiClient.get(
+           '/sync/status?local_uuid=${Uri.encodeQueryComponent(normalizedUuid)}',
+           token: directToken,
+-          timeout: const Duration(seconds: 8),
++          timeout: shortBudget ? CheckoutNetworkPolicy.readOnlyBudget : const Duration(seconds: 8),
+         );
+         final raw = response['data'];
+         if (raw is! Map) return null;
+@@ -867,11 +892,25 @@
+       // Timeout / 429 / 5xx / putus transport adalah ambiguous-after-send:
+       // server mungkin sudah COMMIT. Cari receipt dengan UUID yang sama dulu.
+       transportError = error;
+-      result = await reconcileServerReceipt();
++      final deferAmbiguousRecovery = foregroundCheckout && boundedCashCheckout &&
++          CheckoutNetworkPolicy.isAmbiguousTransport(code);
++      if (deferAmbiguousRecovery) {
++        // First write may have committed. Check the same UUID once; never
++        // make a second sale or print a successful online receipt without ACK.
++        // If unresolved, use the existing durable retry path, not another
++        // health probe + POST + status lookup on the cashier's screen.
++        try {
++          result = await reconcileServerReceipt(shortBudget: true);
++        } on ApiException {
++          result = null;
++        }
++      } else {
++        result = await reconcileServerReceipt();
++      }
+ 
+       // Bila server reachable dan receipt belum ada, retry SEKALI dengan UUID
+       // yang sama. Backend idempotent menjamin tidak membuat transaksi kedua.
+-      if (result == null && await _connectivity.checkReachability()) {
++      if (!deferAmbiguousRecovery && result == null && await _connectivity.checkReachability()) {
+         try {
+           result = await sendSameSale();
+         } on ApiException catch (retryError) {
+@@ -1496,7 +1535,12 @@
+   }
+ 
+   Future<void> _pushSales(List<GlobalOutboxItem> items, StoredSyncCredential credential) async {
+-    await _repository.markSending(items.map((e) => e.id));
++    final claimed = <GlobalOutboxItem>[];
++    for (final item in items) {
++      if (await _repository.claimSaleForSend(item)) claimed.add(item);
++    }
++    if (claimed.isEmpty) return;
++    items = claimed;
+     try {
+       final response = await _apiClient.post(
+         '/sync/sales',
+@@ -1514,8 +1558,7 @@
+       for (final result in results) {
+         final localUuid = (result['local_uuid'] ?? '').toString();
+         final item = byEntity[localUuid];
+-        if (item == null) continue;
+-        handled.add(item.mutationId);
++        if (item == null || !handled.add(item.mutationId)) continue;
+         final statusRaw = (result['status'] ?? '').toString().toLowerCase();
+         final serverStatus = statusRaw == 'synced' || statusRaw == 'duplicate'
+             ? (statusRaw == 'duplicate' ? 'ALREADY_APPLIED' : 'APPLIED')
+@@ -1920,7 +1963,7 @@
+         _queuedWake = true;
+         lastError = null;
+       } else {
+-        await _repository.markCredentialBlocked(items, 'credential server tidak berlaku; login user ${first.ownerUserId} saat online untuk menerbitkan credential baru');
++        await _repository.markCredentialBlocked(items, 'credential server tidak berlaku; login user ${first.ownerUserId} saat online untuk menerbitkan credential baru', includeSendingSale: true);
+         lastError = 'Sinkronisasi user ${first.ownerUserId} diblokir credential. Login user tersebut saat online.';
+       }
+       return;
+@@ -2590,7 +2633,14 @@
+       throw StateError('Credential sinkronisasi transaksi tidak tersedia. Login user pemilik transaksi saat online.');
+     }
+ 
+-    await _repository.markSending([item.id]);
++    if (!await _repository.claimSaleForSend(item, manualRecovery: true)) {
++      final latest = await _repository.outboxByMutation(mutationId);
++      if (latest?.status == 'acknowledged') {
++        final local = await _repository.localSaleSyncInfo(item.entityUuid);
++        return {'status': 'synced', if (local != null) ...local};
++      }
++      throw StateError('Transaksi sedang diproses atau tidak dapat dikirim ulang.');
++    }
+     try {
+       final response = await _apiClient.post(
+         '/sync/sales/recover',
+@@ -2710,8 +2760,9 @@
+   }
+ 
+   Future<void> _wakeAfterConnectivityRecovered() async {
+-    // 1) Lepas retry transport + row `sending` segera; jangan tunggu
+-    // backoff/stale window. UUID mutation tetap sama sehingga replay idempotent.
++    // 1) Lepas retry transport. Row non-SALE `sending` mengikuti baseline;
++    // SALE yang masih mungkin memiliki sender aktif menunggu stale window.
++    // UUID mutation tetap sama sehingga replay idempotent.
+     await _repository.releaseRetryableNow();
+     await _repository.recoverInterruptedSendingNow();
+ 
+--- V57/lib/services/pos_service.dart
++++ V64/lib/services/pos_service.dart
+@@ -19,6 +19,7 @@
+ import 'sync_service.dart';
+ import 'global_sync_coordinator.dart';
+ import 'fast_checkout_policy.dart';
++import 'checkout_network_policy.dart';
+ import 'pos_interaction_gate.dart';
+ import 'warehouse_stock_service.dart';
+ 
+@@ -159,6 +160,7 @@
+   // FIX-21: token monotonik untuk mencegah hasil pencarian lama yang selesai
+   // belakangan menimpa keyword terbaru di layar transaksi.
+   int _posSearchGeneration = 0;
++  int _posFullRefreshGeneration = 0;
+ 
+   // POS CORE V4.1: at most one POS catalogue SELECT may run at a time.
+   // When the user types faster than SQLite can respond, retain only the
+@@ -295,6 +297,7 @@
+     final editCatalogWatch = _editingCompletedSale ? (Stopwatch()..start()) : null;
+     // Full/master refresh membatalkan search ringan yang mungkin masih jalan.
+     final loadGeneration = ++_posSearchGeneration;
++    final fullRefresh = ++_posFullRefreshGeneration;
+     // A full refresh supersedes any pending (not yet started) keystrokes.
+     _nextPosSearchQuery = null;
+     isLoading = true;
+@@ -318,28 +321,28 @@
+               categoryId: selectedCategoryId,
+               limit: 60,
+             );
+-      // Saat pencarian POS dimulai sebelum bootstrap katalog Edit selesai,
+-      // hasil bootstrap yang lebih lama TIDAK boleh menimpa pencarian baru.
++      // Berlaku untuk POS normal maupun Edit: refresh katalog lama tidak
++      // boleh menimpa hasil keyword/kategori terbaru.
+       if (_editServiceDisposed) return;
+-      if (!_editingCompletedSale || loadGeneration == _posSearchGeneration) {
++      if (loadGeneration == _posSearchGeneration) {
+         products = nextProducts;
+       }
+       if (reloadCategories || categories.isEmpty) {
+         final nextCategories = await _productsRepository.categoriesForPos();
+         if (_editServiceDisposed) return;
+-        if (!_editingCompletedSale || loadGeneration == _posSearchGeneration || categories.isEmpty) {
++        if (fullRefresh == _posFullRefreshGeneration) {
+           categories = nextCategories;
+         }
+       }
+     } catch (error) {
+       if (!_editServiceDisposed &&
+-          (!_editingCompletedSale || loadGeneration == _posSearchGeneration)) {
++          loadGeneration == _posSearchGeneration) {
+         errorMessage = 'Data produk lokal gagal dibaca: $error';
+       }
+     } finally {
+       if (!_editServiceDisposed) {
+         if (masterChanged && errorMessage == null) productMasterRevision++;
+-        isLoading = false;
++        if (fullRefresh == _posFullRefreshGeneration) isLoading = false;
+         notifyListeners();
+         if (editCatalogWatch != null) {
+           debugPrint('[EDIT_OPEN_V51] edit_catalog_loaded_ms=${editCatalogWatch.elapsedMilliseconds}');
+@@ -355,6 +358,7 @@
+   /// tetap terlihat sampai hasil terbaru siap sehingga kasir tidak melihat
+   /// spinner/flicker setiap mengetik.
+   Future<void> searchProductsForPos({required String query}) {
++    if (_editServiceDisposed) return Future<void>.value();
+     final normalized = query.trim().replaceAll(RegExp(r'\s+'), ' ');
+     final request = ++_posSearchGeneration;
+     searchQuery = normalized;
+@@ -379,7 +383,7 @@
+   }
+ 
+   Future<void> _drainPosSearch() async {
+-    while (_nextPosSearchQuery != null) {
++    while (!_editServiceDisposed && _nextPosSearchQuery != null) {
+       final normalized = _nextPosSearchQuery!;
+       final request = _nextPosSearchGeneration;
+       _nextPosSearchQuery = null;
+@@ -390,11 +394,11 @@
+           categoryId: selectedCategoryId,
+           limit: 60,
+         );
+-        if (request != _posSearchGeneration) continue;
++        if (_editServiceDisposed || request != _posSearchGeneration) continue;
+         products = result;
+         notifyListeners();
+       } catch (error) {
+-        if (request != _posSearchGeneration) continue;
++        if (_editServiceDisposed || request != _posSearchGeneration) continue;
+         errorMessage = 'Pencarian produk lokal gagal: $error';
+         notifyListeners();
+       } finally {
+@@ -473,7 +477,7 @@
+   /// before returning the sale to the receipt screen. No stock arithmetic or
+   /// source-of-truth decisions happen here; SQLite remains authoritative.
+   Future<void> _refreshSoldProductSnapshots(Set<int> productIds) async {
+-    if (productIds.isEmpty || products.isEmpty) return;
++    if (_editServiceDisposed || productIds.isEmpty || products.isEmpty) return;
+     final visibleIds = products.map((item) => item.idproduk).toSet();
+     final changedVisible = productIds.intersection(visibleIds).toList(growable: false);
+     if (changedVisible.isEmpty) return;
+@@ -483,7 +487,7 @@
+         for (final unit in freshUnits[id] ?? const <LocalProduct>[])
+           unit.idprodukSatuan: unit,
+     };
+-    if (freshByUnitId.isEmpty) return;
++    if (_editServiceDisposed || freshByUnitId.isEmpty) return;
+     products = products.map((product) {
+       return freshByUnitId[product.idprodukSatuan] ?? product;
+     }).toList(growable: false);
+@@ -1843,8 +1847,21 @@
+     // online warehouse transfer, batch allocation or other authoritative
+     // server inspection MUST keep the old online-first behavior. The SAME
+     // checks run again atomically during the actual local commit.
+-    final localFirstCash = quickCashCandidate &&
+-        await _salesRepository.canCheckoutOfflineCashFast(cart);
++    // Preserve the opt-in V57 local-first flag. The default remains online-first.
++    // Faster network fallback is limited to ordinary fully-paid cash with
++    // the SAME local item and customer checks already used for offline SALE.
++    final boundedCashCandidate = CheckoutNetworkPolicy.mayUseBoundedNetwork(
++      method: method, pointsUsed: pointsUsed, paid: amount,
++      total: subtotal + adminFeeFor(method),
++    );
++    final localEligible = (quickCashCandidate || boundedCashCandidate) &&
++        await _salesRepository.canCheckoutOfflineCashFast(
++          cart, customerLocalUuid: selectedCustomer?.localUuid,
++          customerServerId: selectedCustomer?.serverId,
++          isCreditSale: amount < subtotal + adminFeeFor(method),
++        );
++    final localFirstCash = quickCashCandidate && localEligible;
++    final boundedCashCheckout = boundedCashCandidate && localEligible;
+     // Pelaporan jalur untuk diagnosis. Stock pull lama dan master pending
+     // TIDAK menyebabkan fallback jaringan: transaksi TUNAI tetap provisional.
+     // Jika produk batch/konsinyasi/stok lokal tidak aman, fallback online
+@@ -1863,7 +1880,9 @@
+     if (!localFirstCash) {
+       // Legacy ONLINE-first and actual OFFLINE remain unchanged for QRIS,
+       // transfer, piutang, new customers and stale/unknown stock snapshots.
+-      final onlineAvailable = await guard.checkoutBackendReachableNow();
++      final onlineAvailable = await guard.checkoutBackendReachableNow(
++        boundedCashCheckout: boundedCashCheckout,
++      );
+       offlineCash = !onlineAvailable;
+       if (!offlineCash) {
+         try {
+@@ -1874,6 +1893,7 @@
+               'qty_dasar': line.baseQuantity,
+             }).toList(growable: false),
+             requireOnline: true,
++            boundedCashCheckout: boundedCashCheckout,
+           );
+         } on CheckoutTransportUnavailable {
+           // The existing offline fallback is permitted only for pure
+@@ -1920,7 +1940,9 @@
+         note: note,
+         appVersion: AppBuildInfo.appVersion,
+         offlineCash: offlineCash,
+-        deferPushUntilReceipt: localFirstCash,
++        // Reserve a newly committed online row for the foreground ACK path.
++        // Existing 20s hold is durable crash fallback; no schema change.
++        deferPushUntilReceipt: localFirstCash || !offlineCash,
+         tanggalJatuhTempo: tanggalJatuhTempo,
+       ),
+       activeCartUuid: cartUuid,
+@@ -1938,7 +1960,10 @@
+       immediateResult = const <String, dynamic>{'status': 'offline_pending'};
+     } else if (coordinator != null) {
+       try {
+-        immediateResult = await coordinator.pushSaleNow(sale.localUuid);
++        immediateResult = await coordinator.pushSaleNow(
++          sale.localUuid, foregroundCheckout: true,
++          boundedCashCheckout: boundedCashCheckout,
++        );
+       } catch (error) {
+         // Sale sudah COMMIT lokal dengan UUID idempotent. Jangan membuat sale
+         // kedua dan jangan mengembalikan cart untuk di-submit ulang. Simpan
+@@ -1949,6 +1974,16 @@
+       }
+     }
+ 
++    // Online hold only reserves the initial foreground attempt. If it ended
++    // before claiming the row, release the pending hold so the original wake
++    // path can resume immediately. Failed/acknowledged rows are not modified.
++    if (!offlineCash) {
++      try {
++        await _salesRepository.releaseSaleAfterReceiptShown(sale.localUuid);
++      } catch (error) {
++        debugPrint('[POS_SYNC] release foreground hold failed: ${error.runtimeType}');
++      }
++    }
+     perfStage('sale_ack');
+     final immediateStatus = (immediateResult?['status'] ?? '').toString().toLowerCase();
+     if (!localFirstCash &&
+@@ -1976,9 +2011,7 @@
+       final soldProductIds = localFirstCash
+           ? cart.map((line) => line.product.idproduk).where((id) => id != 0).toSet()
+           : const <int>{};
+-      _cartUuid = await _salesRepository.ensureActiveCart(userId);
+-      cart = const [];
+-      selectedCustomer = null;
++      await _resetCartAfterCommittedSale(userId);
+       if (localFirstCash) {
+         // Nota harus didahulukan. Refresh produk terjual tanpa await setelah
+         // UI sempat bernavigasi; SQLite tetap menjadi sumber stok resmi lokal.
+@@ -2039,9 +2072,7 @@
+     final trackedWithoutAck =
+         ackStatusForReceipt != 'synced' && ackStatusForReceipt != 'duplicate';
+     if (syncRejected || trackedWithoutAck) {
+-      _cartUuid = await _salesRepository.ensureActiveCart(userId);
+-      cart = const [];
+-      selectedCustomer = null;
++      await _resetCartAfterCommittedSale(userId);
+       await refreshProducts(reloadCategories: false);
+       // V65: tangkap KODE konflik nyata agar tidak salah menyimpulkan semua
+       // konflik berasal dari Konsinyasi. Hanya memperkaya pesan diagnostik;
+@@ -2076,12 +2107,22 @@
+     if (serverPointsBalance != null) sale.payload['points_balance'] = serverPointsBalance < 0 ? 0 : serverPointsBalance;
+ 
+     lastCompletedSale = sale;
+-    _cartUuid = await _salesRepository.ensureActiveCart(userId);
+-    cart = const [];
+-    selectedCustomer = null;
++    await _resetCartAfterCommittedSale(userId);
+     await refreshProducts(reloadCategories: false);
+     perfStage('catalog_refresh');
+     return sale;
++  }
++
++  /// Only called after completeSale committed. Do not re-expose paid cart.
++  Future<void> _resetCartAfterCommittedSale(int userId) async {
++    _cartUuid = null;
++    cart = const [];
++    selectedCustomer = null;
++    try {
++      _cartUuid = await _salesRepository.ensureActiveCart(userId);
++    } catch (error) {
++      errorMessage = 'Transaksi tersimpan; keranjang baru belum siap: $error';
++    }
+   }
+ 
+   /// Dipanggil sesudah frame nota untuk penjualan yang masih PENDING.
+--- V57/pubspec.yaml
++++ V64/pubspec.yaml
+@@ -16,7 +16,7 @@
+ # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
+ # In Windows, build-name is used as the major, minor, and patch parts
+ # of the product and file versions while build-number is used as the build suffix.
+-version: 1.0.57+5831
++version: 1.0.64+5838
+ environment:
+   sdk: ^3.12.2
+ 
+--- V57/lib/services/checkout_network_policy.dart
++++ V64/lib/services/checkout_network_policy.dart
+@@ -0,0 +1,15 @@
++/// Network budgets for ordinary cash checkout only. Does not authorize a sale.
++/// The original server/SQLite business guards still decide eligibility.
++abstract final class CheckoutNetworkPolicy {
++  static const Duration readOnlyBudget = Duration(seconds: 3);
++  static const Duration firstSalePostBudget = Duration(seconds: 15);
++
++  static bool mayUseBoundedNetwork({required String method,
++      required int pointsUsed, required int paid, required int total}) =>
++      method.toUpperCase() == 'TUNAI' && pointsUsed == 0 &&
++      paid >= 0 && total >= 0 && paid >= total;
++
++  // A real business rejection is never interpreted as loss of connection.
++  static bool isAmbiguousTransport(int? code) =>
++      code == null || code == 502 || code == 503 || code == 504;
++}

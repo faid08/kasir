@@ -1,0 +1,48 @@
+PASS claim pending hold=None
+PASS claim pending hold=2026-11-30T12:01:00.000
+PASS claim pending hold=2026-11-30T11:59:00.000
+PASS claim failed_retryable hold=2026-11-30T12:01:00.000
+PASS claim failed_retryable hold=2026-11-30T11:59:00.000
+PASS claim sending hold=None
+PASS claim acknowledged hold=None
+PASS claim needs_review hold=None
+PASS claim cancelled hold=None
+PASS wrong type/op SALE/CREATE
+PASS wrong type/op PURCHASE/CREATE
+PASS wrong type/op SALE_EDIT/CREATE
+PASS stale snapshot field 1
+PASS stale snapshot field 2
+PASS stale snapshot field 3
+PASS stale snapshot field 4
+PASS stale snapshot field 5
+PASS stale snapshot field 6
+PASS stale snapshot field 7
+PASS stale snapshot field 8
+PASS dependency pending
+PASS dependency acknowledged
+PASS dependency cancelled
+PASS missing dependency
+PASS two independent SQLite connections, one claimant
+PASS reconnect SALE_EDIT sending 2026-11-30T11:59:00.000
+PASS reconnect SALE_EDIT sending 2026-11-30T11:57:00.000
+PASS reconnect SALE_EDIT sending None
+PASS reconnect SALE_EDIT acknowledged 2026-11-30T11:57:00.000
+PASS reconnect SALE sending 2026-11-30T11:59:00.000
+PASS reconnect PURCHASE sending 2026-11-30T11:59:00.000
+PASS manual retry acknowledged
+PASS manual retry cancelled
+PASS manual retry sending
+PASS manual retry needs_review
+PASS manual retry failed_retryable
+PASS manual retry pending
+PASS duplicate prevention pending
+PASS duplicate prevention sending
+PASS duplicate prevention failed_retryable
+PASS duplicate prevention needs_review
+PASS duplicate prevention acknowledged
+PASS duplicate prevention cancelled
+PASS orphan unresolved shadow blocks duplicate
+PASS different target does not block
+PASS two edit inserts on same target, one winner
+46/46 SQLite scenarios passed
+PASS static wiring checks (ACK, manual reconciliation, probe order, duplicate guard)

@@ -1,0 +1,634 @@
+--- a/lib/app_build_info.dart
++++ b/lib/app_build_info.dart
+@@ -3,9 +3,9 @@
+ /// Values can still be overridden in CI with --dart-define, but every release
+ /// must also increment `version:` in pubspec.yaml so APK/AAB metadata agrees.
+ abstract final class AppBuildInfo {
+-  static const String version = String.fromEnvironment('APP_VERSION', defaultValue: '1.0.64');
+-  static const String buildNumber = String.fromEnvironment('APP_BUILD_NUMBER', defaultValue: '5838');
+-  static const String revision = String.fromEnvironment('APP_REVISION', defaultValue: 'V64-PRESERVE-ORIGINAL-FLOW-5838');
++  static const String version = String.fromEnvironment('APP_VERSION', defaultValue: '1.0.65');
++  static const String buildNumber = String.fromEnvironment('APP_BUILD_NUMBER', defaultValue: '5839');
++  static const String revision = String.fromEnvironment('APP_REVISION', defaultValue: 'V65-SALE-EDIT-INTEGRITY-5839');
+ 
+   static const String appVersion = '$version+$buildNumber';
+   static const String diagnosticVersion = '$appVersion • $revision';
+--- a/lib/repositories/local_financial_repository.dart
++++ b/lib/repositories/local_financial_repository.dart
+@@ -94,6 +94,28 @@
+           throw StateError('Mutation ID lokal sudah dipakai dengan payload berbeda');
+         }
+         return;
++      }
++
++      // V65: repeat the existing active-edit check inside the same SQLite
++      // transaction as the insert, before reserving a shift sequence.
++      if (normalizedType == 'SALE_EDIT' && normalizedOperation == 'UPDATE' && targetServerId != null) {
++        final active = await txn.rawQuery("""
++          SELECT f.mutation_id FROM local_financial_mutations f
++          LEFT JOIN sync_queue q ON q.mutation_id=f.mutation_id
++          WHERE f.entity_type='SALE_EDIT' AND f.target_server_id=?
++            AND LOWER(COALESCE(q.status,f.local_status,'')) NOT IN ('acknowledged','synced','cancelled')
++          LIMIT 1
++        """, [targetServerId]);
++        if (active.isNotEmpty) {
++          throw StateError('Masih ada edit sebelumnya yang belum selesai. Periksa antrean sebelum membuat revisi baru.');
++        }
++        // A competing edit might have been acknowledged between the screen
++        // check and this transaction. Use the existing canonical revision marker.
++        final confirmed = await txn.query('local_financial_cache', columns: ['payload_json'],
++            where: 'cache_key=?', whereArgs: ['sale_edit:latest:server:$targetServerId'], limit: 1);
++        if (confirmed.isNotEmpty && _int(_decodeMap(confirmed.first['payload_json'])['revision']) > _int(payload['base_revision'])) {
++          throw StateError('Detail transaksi lama; muat ulang revisi terbaru sebelum mengedit lagi');
++        }
+       }
+ 
+       // Serialize duplicate VOID intents before consuming a Shift sequence.
+--- a/lib/repositories/local_global_sync_repository.dart
++++ b/lib/repositories/local_global_sync_repository.dart
+@@ -25,6 +25,7 @@
+   // Diterbitkan dari kolom queue durable last_attempt_at, BUKAN status
+   // jaringan sementara. Digunakan untuk probe ACK sebelum retry SALE_EDIT.
+   final bool hasPriorSendAttempt;
++  final String? sourceLastAttemptAt;
+   final String status;
+   final String? dependsOnMutationId;
+ 
+@@ -41,6 +42,7 @@
+     required this.priority,
+     required this.retryCount,
+     this.hasPriorSendAttempt = false,
++    this.sourceLastAttemptAt,
+     required this.status,
+     required this.dependsOnMutationId,
+   });
+@@ -1552,6 +1554,25 @@
+     return count == 1;
+   }
+ 
++  /// V65: claim SALE_EDIT before status probe OR POST, using the immutable
++  /// queue snapshot. Never bypass receipt hold, dependency or retry schedule.
++  Future<bool> claimSaleEditForSend(GlobalOutboxItem item) async {
++    if (item.entityType != 'SALE_EDIT' || item.operation != 'UPDATE' || item.sourcePayloadJson == null) return false;
++    if (item.status != 'pending' && item.status != 'failed_retryable') return false;
++    final db = await _database.database;
++    final now = DateTime.now().toIso8601String();
++    final count = await db.update('sync_queue', {
++      'status': 'sending', 'last_attempt_at': now, 'updated_at': now,
++    }, where: "id=? AND entity_type='SALE_EDIT' AND operation='UPDATE' "
++        "AND mutation_id=? AND owner_user_id=? AND device_uuid=? AND entity_uuid=? AND payload_json=? "
++        "AND status=? AND retry_count=? AND last_attempt_at IS ? AND (next_retry_at IS NULL OR next_retry_at<=?) "
++        "AND (depends_on_mutation_id IS NULL OR EXISTS (SELECT 1 FROM sync_queue parent "
++        "WHERE parent.mutation_id=sync_queue.depends_on_mutation_id AND parent.status='acknowledged'))",
++      whereArgs: [item.id, item.mutationId, item.ownerUserId, item.deviceUuid,
++        item.entityUuid, item.sourcePayloadJson, item.status, item.retryCount, item.sourceLastAttemptAt, now]);
++    return count == 1;
++  }
++
+   Future<void> markSending(Iterable<int> ids) async {
+     final list = ids.toList(growable: false);
+     if (list.isEmpty) return;
+@@ -1663,6 +1684,7 @@
+     required String serverStatus,
+     String? message,
+     Map<String, dynamic>? serverResult,
++    bool requireSaleEditNotSending = false,
+   }) async {
+     final db = await _database.database;
+     final now = DateTime.now().toIso8601String();
+@@ -1700,11 +1722,12 @@
+           committedServerSaleId > 0;
+       final isAck = baseAck || committedSaleReview;
+       final isReview = baseReview && !committedSaleReview;
+-      // SALE terminal ACK/cancel must not regress after a delayed retry result.
+-      // Leave every other entity's existing result handling unchanged.
+-      if (entityType == 'SALE') {
++      // SALE and SALE_EDIT terminal ACK/cancel must not regress after a
++      // delayed result. Do not change the business handling of other entities.
++      if (entityType == 'SALE' || entityType == 'SALE_EDIT') {
+         final oldStatus = rows.first['status']?.toString();
+         if (oldStatus == 'acknowledged' || oldStatus == 'cancelled') return;
++        if (entityType == 'SALE_EDIT' && requireSaleEditNotSending && oldStatus == 'sending') return;
+         if (oldStatus == 'needs_review' && !isAck) return;
+       }
+ 
+@@ -5757,7 +5780,7 @@
+             'next_retry_at': null,
+             'updated_at': now,
+           },
+-          where: item.entityType != 'SALE' ? 'mutation_id = ?' :
++          where: item.entityType != 'SALE' && item.entityType != 'SALE_EDIT' ? 'mutation_id = ?' :
+               (includeSendingSale
+                   ? "mutation_id = ? AND status IN ('pending','failed_retryable','sending','needs_review')"
+                   : "mutation_id = ? AND status IN ('pending','failed_retryable','needs_review')"),
+@@ -6246,7 +6269,7 @@
+             last_error=COALESCE(last_error, 'Recovered immediately after connectivity restored'),
+             updated_at=?
+         WHERE entity_type IN ($placeholders) AND status='sending'
+-          AND (entity_type<>'SALE' OR last_attempt_at IS NULL OR last_attempt_at<?)$ownerWhere
++          AND (entity_type NOT IN ('SALE','SALE_EDIT') OR last_attempt_at IS NULL OR last_attempt_at<?)$ownerWhere
+       ''', args);
+ 
+       if (changed > 0) {
+@@ -9642,7 +9665,7 @@
+     final db = await _database.database;
+     final now = DateTime.now().toIso8601String();
+     await db.transaction((txn) async {
+-      final changed = await txn.update('sync_queue', {'status': 'pending', 'next_retry_at': null, 'last_error': null, 'updated_at': now}, where: "mutation_id = ? AND (entity_type<>'SALE' OR status IN ('pending','failed_retryable','needs_review'))", whereArgs: [mutationId]);
++      final changed = await txn.update('sync_queue', {'status': 'pending', 'next_retry_at': null, 'last_error': null, 'updated_at': now}, where: "mutation_id = ? AND (entity_type NOT IN ('SALE','SALE_EDIT') OR status IN ('pending','failed_retryable','needs_review'))", whereArgs: [mutationId]);
+       if (changed == 0) return;
+       await txn.update('local_financial_mutations', {'local_status': 'LOCAL_PENDING', 'conflict_json': null, 'updated_at': now}, where: 'mutation_id = ?', whereArgs: [mutationId]);
+     });
+@@ -9662,6 +9685,7 @@
+         retryCount: _int(row['retry_count']),
+         hasPriorSendAttempt: _int(row['retry_count']) > 0 ||
+             ((row['last_attempt_at'] ?? '').toString().trim().isNotEmpty),
++        sourceLastAttemptAt: row['last_attempt_at']?.toString(),
+         status: (row['status'] ?? '').toString().toLowerCase(),
+         dependsOnMutationId: row['depends_on_mutation_id']?.toString(),
+       );
+--- a/lib/repositories/local_support_repository.dart
++++ b/lib/repositories/local_support_repository.dart
+@@ -201,6 +201,9 @@
+         }
+         if (existing.isNotEmpty &&
+             (existing.first['sync_status'] ?? '').toString().toUpperCase() != 'SYNCED') continue;
++        final incomingRevision = _int(item['server_revision']);
++        if (existing.isNotEmpty && incomingRevision > 0 &&
++            _int(existing.first['server_revision']) > incomingRevision) continue;
+         final row = <String, Object?>{
+           'idcustomer': id,
+           'kode_customer': item['kode_customer']?.toString(),
+--- a/lib/screens/kulakan/kulakan_form_screen.dart
++++ b/lib/screens/kulakan/kulakan_form_screen.dart
+@@ -56,6 +56,7 @@
+   Timer? _debounce;
+   List<ProdukListItem> _results = [];
+   bool _searching = false;
++  int _productSearchGeneration = 0;
+   bool _saving = false;
+   // UI-only: total yang diketik kasir tidak selalu bisa diwakili oleh
+   // harga satuan INTEGER pada protokol Kulakan yang sudah ada.
+@@ -467,9 +468,11 @@
+   }
+ 
+   Future<void> _runSearch(String value) async {
++    if (!mounted) return;
++    final generation = ++_productSearchGeneration;
+     final trimmed = value.trim();
+     if (trimmed.isEmpty) {
+-      setState(() => _results = []);
++      setState(() { _results = []; _searching = false; });
+       return;
+     }
+     setState(() => _searching = true);
+@@ -479,12 +482,12 @@
+         token,
+         search: trimmed,
+       );
+-      if (!mounted) return;
++      if (!mounted || generation != _productSearchGeneration) return;
+       setState(() => _results = page.items);
+     } catch (_) {
+-      if (mounted) setState(() => _results = []);
++      if (mounted && generation == _productSearchGeneration) setState(() => _results = []);
+     } finally {
+-      if (mounted) setState(() => _searching = false);
++      if (mounted && generation == _productSearchGeneration) setState(() => _searching = false);
+     }
+   }
+ 
+@@ -566,9 +569,11 @@
+     final normalized = code.trim();
+     if (normalized.isEmpty) return;
+ 
++    _debounce?.cancel();
++    final scanGeneration = ++_productSearchGeneration;
+     final localRepo = context.read<LocalProductRepository>();
+     final local = await localRepo.findSmallestUnitForBarcodeScan(normalized);
+-    if (!mounted) return;
++    if (!mounted || scanGeneration != _productSearchGeneration) return;
+ 
+     _search.text = normalized;
+     _search.selection = TextSelection.collapsed(offset: normalized.length);
+@@ -578,14 +583,15 @@
+       // paling kecil, jadi langsung masukkan qty 1 dengan harga beli master.
+       // Scan berulang pada unit yang sama menambah qty, bukan mereset ke 1.
+       _addScannedLocalUnit(local);
+-      setState(() => _results = []);
++      setState(() { _results = []; _searching = false; });
+       return;
+     }
+ 
+     // Jika local master belum memiliki barcode ini, coba server agar barcode
+     // yang baru tersinkron di server tetap dapat ditemukan.
++    final expectedSearchGeneration = _productSearchGeneration + 1;
+     await _runSearch(normalized);
+-    if (!mounted) return;
++    if (!mounted || expectedSearchGeneration != _productSearchGeneration) return;
+     if (_results.isNotEmpty) {
+       final added = await _addSmallestServerUnit(_results.first);
+       if (added && mounted) {
+@@ -1045,6 +1051,7 @@
+                               controller: _search,
+                               style: TextStyle(fontSize: r.font(14)),
+                               onChanged: (value) {
++                                ++_productSearchGeneration;
+                                 _debounce?.cancel();
+                                 _debounce = Timer(
+                                   const Duration(milliseconds: 300),
+@@ -1052,19 +1059,23 @@
+                                 );
+                               },
+                               onSubmitted: (value) async {
++                                final scanGeneration = ++_productSearchGeneration;
+                                 _debounce?.cancel();
+                                 final normalized = value.trim();
+-                                if (normalized.isEmpty) return;
++                                if (normalized.isEmpty) {
++                                  setState(() { _results = []; _searching = false; });
++                                  return;
++                                }
+                                 final local = await context
+                                     .read<LocalProductRepository>()
+                                     .findSmallestUnitForBarcodeScan(normalized);
+-                                if (!mounted) return;
++                                if (!mounted || scanGeneration != _productSearchGeneration) return;
+                                 if (local != null) {
+                                   // Hardware barcode scanner biasanya menulis ke field
+                                   // lalu mengirim Enter. Perlakukan sama dengan tombol
+                                   // scanner kamera: langsung unit aktif paling kecil.
+                                   _addScannedLocalUnit(local);
+-                                  setState(() => _results = []);
++                                  setState(() { _results = []; _searching = false; });
+                                   return;
+                                 }
+                                 // Bukan barcode -> tetap jadi pencarian manual biasa.
+--- a/lib/screens/retur_customer/retur_customer_form_screen.dart
++++ b/lib/screens/retur_customer/retur_customer_form_screen.dart
+@@ -32,6 +32,9 @@
+   final Map<int, String> _alasan = {};
+   bool _loading = true;
+   bool _saving = false;
++  bool _loadingDetail = false;
++  int _listGeneration = 0;
++  int _detailGeneration = 0;
+   String _metode = 'PENGURANG_PIUTANG';
+ 
+   @override
+@@ -40,21 +43,25 @@
+   void dispose(){_search.dispose();_referensi.dispose();_keterangan.dispose();for(final c in _qtyControllers.values){c.dispose();}super.dispose();}
+ 
+   Future<void> _loadTransactions() async {
++    if (!mounted) return;
++    final generation = ++_listGeneration;
+     setState(()=>_loading=true);
+     try {
+       final token=context.read<AuthService>().token??'';
+       final data=await context.read<ReturCustomerService>().transaksi(token,search:_search.text);
+-      if(!mounted)return;setState((){_transactions=data;_loading=false;});
+-    } catch(e){if(!mounted)return;setState(()=>_loading=false);_showError(e);}
++      if(!mounted||generation!=_listGeneration)return;setState((){_transactions=data;_loading=false;});
++    } catch(e){if(!mounted||generation!=_listGeneration)return;setState(()=>_loading=false);_showError(e);}
+   }
+ 
+   Future<void> _selectTransaction(ReturCustomerSourceTransaction tx) async {
+-    setState((){_selected=tx;_detail=null;_qty.clear();for(final c in _qtyControllers.values){c.dispose();}_qtyControllers.clear();_kondisi.clear();_alasan.clear();});
++    final generation = ++_detailGeneration;
++    setState((){_loadingDetail=true;_selected=tx;_detail=null;_qty.clear();for(final c in _qtyControllers.values){c.dispose();}_qtyControllers.clear();_kondisi.clear();_alasan.clear();});
+     try {
+       final token=context.read<AuthService>().token??'';
+       final d=await context.read<ReturCustomerService>().transaksiDetailSource(token,tx);
+-      if(!mounted)return;setState((){_detail=d;for(final i in d.items){_qty[i.idpenjualanItem]=0.0;_qtyControllers[i.idpenjualanItem]=TextEditingController(text:'0');_kondisi[i.idpenjualanItem]='BAIK';_alasan[i.idpenjualanItem]='SALAH_BELI';}});
+-    } catch(e){_showError(e);}
++      if(!mounted||generation!=_detailGeneration)return;setState((){_detail=d;for(final i in d.items){_qty[i.idpenjualanItem]=0.0;_qtyControllers[i.idpenjualanItem]=TextEditingController(text:'0');_kondisi[i.idpenjualanItem]='BAIK';_alasan[i.idpenjualanItem]='SALAH_BELI';}});
++    } catch(e){if(mounted&&generation==_detailGeneration)_showError(e);}
++    finally {if(mounted&&generation==_detailGeneration)setState(()=>_loadingDetail=false);}
+   }
+ 
+   int _nilaiBaris(ReturCustomerSourceItem item, double qty) {
+@@ -68,16 +75,23 @@
+   }
+ 
+   Future<void> _save() async {
++    if (_saving) return;
+     final d=_detail;if(d==null){_snack('Pilih transaksi penjualan asal terlebih dahulu');return;}
+     final items=<Map<String,dynamic>>[];
+     for(final i in d.items){final q=_qty[i.idpenjualanItem]??0;if(q<=0)continue;items.add({'idpenjualan_item':i.idpenjualanItem,if((i.localItemUuid??'').isNotEmpty)'local_item_uuid':i.localItemUuid,'qty':q,'kondisi':_kondisi[i.idpenjualanItem]??'BAIK','alasan':_alasan[i.idpenjualanItem]??'LAINNYA'});}
+     if(items.isEmpty){_snack('Masukkan QTY retur minimal pada satu barang');return;}
+-    if(!await ensureOperationalShift(context, actionLabel:'memproses retur customer'))return;
+-    if(!mounted)return;
++    final selectedKey = _selected?.selectionKey;
++    final sourceLocalUuid = _selected?.localSaleUuid;
+     setState(()=>_saving=true);
+     try{
++      if(!await ensureOperationalShift(context, actionLabel:'memproses retur customer'))return;
++      if(!mounted)return;
++      if (_selected?.selectionKey != selectedKey || !identical(_detail, d)) {
++        _snack('Transaksi asal berubah. Periksa kembali sebelum menyimpan retur.');
++        return;
++      }
+       final token=context.read<AuthService>().token??'';
+-      final result=await context.read<ReturCustomerService>().tambah(token,idpenjualan:d.header.idpenjualan,sourceLocalUuid:_selected?.localSaleUuid,metodePenyelesaian:_metode,clientMutationId:_clientMutationId,referensiRefund:_referensi.text.trim().isEmpty?null:_referensi.text.trim(),keterangan:_keterangan.text.trim().isEmpty?null:_keterangan.text.trim(),items:items);
++      final result=await context.read<ReturCustomerService>().tambah(token,idpenjualan:d.header.idpenjualan,sourceLocalUuid:sourceLocalUuid,metodePenyelesaian:_metode,clientMutationId:_clientMutationId,referensiRefund:_referensi.text.trim().isEmpty?null:_referensi.text.trim(),keterangan:_keterangan.text.trim().isEmpty?null:_keterangan.text.trim(),items:items);
+       if(!mounted)return;
+       await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(title:Text(result.kodeRetur=='MENUNGGU-SYNC'?'Retur tersimpan':'Retur berhasil'),content:Text(result.kodeRetur=='MENUNGGU-SYNC'?'Retur tersimpan aman di perangkat dan akan disinkron otomatis saat koneksi tersedia.':'${result.kodeRetur}\nNilai retur: ${formatRupiah(result.totalNilaiRetur)}\nPengurang piutang: ${formatRupiah(result.nominalPengurangPiutang)}\nRefund: ${formatRupiah(result.nominalRefund)}'),actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('OK'))]));
+       if(mounted)Navigator.pop(context,true);
+@@ -97,12 +111,12 @@
+         _section('1. Pilih transaksi penjualan asal',[
+           Row(children:[Expanded(child:TextField(key:const Key('retur_customer_search'),controller:_search,onSubmitted:(_)=>_loadTransactions(),decoration:const InputDecoration(hintText:'Cari nomor transaksi / pelanggan',prefixIcon:Icon(Icons.search),filled:true,fillColor:Colors.white,isDense:true))),const SizedBox(width:8),IconButton.filled(onPressed:_loadTransactions,icon:const Icon(Icons.search))]),
+           const SizedBox(height:10),
+-          if(_loading)const LinearProgressIndicator() else DropdownButtonFormField<String>(value:_selected?.selectionKey,isExpanded:true,decoration:const InputDecoration(labelText:'Transaksi',filled:true,fillColor:Colors.white,isDense:true,border:OutlineInputBorder()),items:_transactions.map((t)=>DropdownMenuItem(value:t.selectionKey,child:Text('${t.kodeTransaksi}${t.isLocalOnly?' • BELUM SYNC':''} • ${t.namaCustomer} • ${formatRupiah(t.totalTagihan-t.totalReturCustomer)}',overflow:TextOverflow.ellipsis))).toList(),onChanged:(key){if(key==null)return;final tx=_transactions.firstWhere((x)=>x.selectionKey==key);_selectTransaction(tx);}),
++          if(_loading)const LinearProgressIndicator() else DropdownButtonFormField<String>(value:_transactions.any((t)=>t.selectionKey==_selected?.selectionKey)?_selected?.selectionKey:null,isExpanded:true,decoration:const InputDecoration(labelText:'Transaksi',filled:true,fillColor:Colors.white,isDense:true,border:OutlineInputBorder()),items:_transactions.map((t)=>DropdownMenuItem(value:t.selectionKey,child:Text('${t.kodeTransaksi}${t.isLocalOnly?' • BELUM SYNC':''} • ${t.namaCustomer} • ${formatRupiah(t.totalTagihan-t.totalReturCustomer)}',overflow:TextOverflow.ellipsis))).toList(),onChanged:(key){if(key==null)return;final tx=_transactions.firstWhere((x)=>x.selectionKey==key);_selectTransaction(tx);}),
+           if(_selected!=null)...[const SizedBox(height:8),_infoCard(_selected!)],
+         ]),
+         const SizedBox(height:12),
+         _section('2. Pilih barang dan QTY retur',[
+-          if(_selected!=null&&_detail==null)const Padding(padding:EdgeInsets.all(16),child:Center(child:CircularProgressIndicator()))
++          if(_loadingDetail)const Padding(padding:EdgeInsets.all(16),child:Center(child:CircularProgressIndicator()))
+           else if(_detail==null)const Text('Pilih transaksi terlebih dahulu.',style:TextStyle(color:AppColors.textGray))
+           else ..._detail!.items.map(_itemCard),
+         ]),
+--- a/lib/screens/retur_supplier/retur_supplier_form_screen.dart
++++ b/lib/screens/retur_supplier/retur_supplier_form_screen.dart
+@@ -39,6 +39,11 @@
+   bool _loadingExpired = false;
+   bool _loadingSuppliers = false;
+   bool _saving = false;
++  bool _loadingDetail = false;
++  int _listGeneration = 0;
++  int _detailGeneration = 0;
++  int _expiredGeneration = 0;
++  int _debtGeneration = 0;
+ 
+   // Retur dari pembelian existing.
+   List<ReturSupplierSourceTransaction> _transactions = const [];
+@@ -90,12 +95,13 @@
+ 
+   Future<void> _load() async {
+     if (!mounted) return;
++    final generation = ++_listGeneration;
+     setState(() => _loading = true);
+     try {
+       final x = await context.read<ReturSupplierService>().transaksi(_token, search: _search.text);
+-      if (mounted) setState(() { _transactions = x; _loading = false; });
++      if (mounted && generation == _listGeneration) setState(() { _transactions = x; _loading = false; });
+     } catch (e) {
+-      if (mounted) {
++      if (mounted && generation == _listGeneration) {
+         setState(() => _loading = false);
+         _err(e);
+       }
+@@ -118,10 +124,11 @@
+ 
+   Future<void> _loadExpired() async {
+     if (!mounted) return;
++    final generation = ++_expiredGeneration;
+     setState(() => _loadingExpired = true);
+     try {
+       final x = await context.read<ReturSupplierService>().expiredBatch(_token, search: _expiredSearch.text);
+-      if (!mounted) return;
++      if (!mounted || generation != _expiredGeneration) return;
+       setState(() {
+         _expiredQueryHasMatch = x.isNotEmpty;
+ 
+@@ -163,7 +170,7 @@
+         _loadingExpired = false;
+       });
+     } catch (e) {
+-      if (mounted) {
++      if (mounted && generation == _expiredGeneration) {
+         setState(() => _loadingExpired = false);
+         _err(e);
+       }
+@@ -183,7 +190,9 @@
+   }
+ 
+   Future<void> _select(ReturSupplierSourceTransaction tx) async {
++    final generation = ++_detailGeneration;
+     setState(() {
++      _loadingDetail = true;
+       _selected = tx;
+       _detail = null;
+       _qty.clear();
+@@ -193,7 +202,7 @@
+     });
+     try {
+       final d = await context.read<ReturSupplierService>().transaksiDetail(_token, tx.idkulakan);
+-      if (mounted) {
++      if (mounted && generation == _detailGeneration) {
+         setState(() {
+           _detail = d;
+           for (final i in d.items) {
+@@ -204,11 +213,14 @@
+         });
+       }
+     } catch (e) {
+-      _err(e);
++      if (mounted && generation == _detailGeneration) _err(e);
++    } finally {
++      if (mounted && generation == _detailGeneration) setState(() => _loadingDetail = false);
+     }
+   }
+ 
+   Future<void> _selectSupplier(int? id) async {
++    final generation = ++_debtGeneration;
+     setState(() {
+       _selectedSupplierId = id;
+       _supplierDebt = null;
+@@ -216,9 +228,9 @@
+     if (id == null) return;
+     try {
+       final debt = await context.read<ReturSupplierService>().supplierDebt(_token, id);
+-      if (mounted) setState(() => _supplierDebt = debt);
++      if (mounted && generation == _debtGeneration) setState(() => _supplierDebt = debt);
+     } catch (e) {
+-      _err(e);
++      if (mounted && generation == _debtGeneration) _err(e);
+     }
+   }
+ 
+@@ -298,11 +310,10 @@
+       }
+     }
+     if (items.isEmpty) { _snack('Masukkan QTY retur minimal satu barang'); return; }
+-    if (!await ensureOperationalShift(context, actionLabel: 'memproses retur supplier')) return;
+-    if (!mounted) return;
+-
+     setState(() => _saving = true);
+     try {
++      if (!await ensureOperationalShift(context, actionLabel: 'memproses retur supplier')) return;
++      if (!mounted) return;
+       final r = await context.read<ReturSupplierService>().tambah(
+         _token,
+         idkulakan: d.header.idkulakan,
+@@ -336,11 +347,10 @@
+       }
+     }
+     if (items.isEmpty) { _snack('Masukkan QTY retur minimal satu stok expired'); return; }
+-    if (!await ensureOperationalShift(context, actionLabel: 'memproses retur supplier expired')) return;
+-    if (!mounted) return;
+-
+     setState(() => _saving = true);
+     try {
++      if (!await ensureOperationalShift(context, actionLabel: 'memproses retur supplier expired')) return;
++      if (!mounted) return;
+       final r = await context.read<ReturSupplierService>().tambahExpired(
+         _token,
+         idsupplier: supplierId,
+@@ -468,7 +478,7 @@
+         const LinearProgressIndicator()
+       else
+         DropdownButtonFormField<int>(
+-          value: _selected?.idkulakan,
++          value: _transactions.any((t) => t.idkulakan == _selected?.idkulakan) ? _selected?.idkulakan : null,
+           isExpanded: true,
+           decoration: const InputDecoration(labelText: 'Pembelian', border: OutlineInputBorder(), isDense: true),
+           items: _transactions
+@@ -487,7 +497,7 @@
+     ]),
+     const SizedBox(height: 12),
+     _section('2. Barang yang dikembalikan', [
+-      if (_selected != null && _detail == null)
++      if (_loadingDetail)
+         const Center(child: CircularProgressIndicator())
+       else if (_detail == null)
+         const Text('Pilih pembelian terlebih dahulu.', style: TextStyle(color: AppColors.textGray))
+--- a/lib/services/dashboard_service.dart
++++ b/lib/services/dashboard_service.dart
+@@ -26,6 +26,9 @@
+        _connectivity = connectivityService,
+        _localAnalytics = localAnalyticsRepository;
+ 
++  int _summaryGeneration = 0;
++  String? _summaryOwnerKey;
++  String? _summaryToken;
+   bool isLoading = false;
+   String? errorMessage;
+   int? errorStatusCode;
+@@ -181,31 +184,44 @@
+   }
+ 
+   Future<void> fetchSummary(String token) async {
+-    if (isLoading) return;
++    final cacheKey = _cacheKey;
++    if (_authService != null && _authService.token != token) return;
++    if (isLoading && _summaryOwnerKey == cacheKey && _summaryToken == token) return;
++    if (_summaryOwnerKey != cacheKey || _summaryToken != token) {
++      summary = null; usingCache = false; cacheStale = false; cachedAt = null;
++    }
++    _summaryOwnerKey = cacheKey;
++    _summaryToken = token;
++    final generation = ++_summaryGeneration;
++    bool current() => generation == _summaryGeneration && cacheKey == _cacheKey &&
++        (_authService == null || _authService.token == token);
+     isLoading = true; errorMessage = null; errorStatusCode = null; notifyListeners();
+     try {
+       final result = await _apiClient.get('/dashboard/summary', token: token);
++      if (!current()) return;
+       final data = result['data'];
+       if (data is! Map) throw ApiException('Data dashboard dari server tidak valid');
+       final payload = Map<String, dynamic>.from(data);
+       summary = DashboardSummary.fromJson(payload);
+       usingCache = false; cacheStale = false; cachedAt = DateTime.now();
+-      await _localSupport?.cacheDashboard(payload, cacheKey: _cacheKey);
++      await _localSupport?.cacheDashboard(payload, cacheKey: cacheKey);
+     } on ApiException catch (error) {
++      if (!current()) return;
+       if (error.statusCode == 401 || error.statusCode == 403) {
+         summary = null; errorMessage = error.message; errorStatusCode = error.statusCode;
+       } else {
+-        await _fallbackCache(error.message, error.statusCode);
++        await _fallbackCache(error.message, error.statusCode, cacheKey: cacheKey, current: current);
+       }
+     } catch (_) {
+-      await _fallbackCache('Tidak bisa terhubung ke server', null);
++      if (current()) await _fallbackCache('Tidak bisa terhubung ke server', null, cacheKey: cacheKey, current: current);
+     } finally {
+-      isLoading = false; notifyListeners();
+-    }
+-  }
+-
+-  Future<void> _fallbackCache(String message, int? status) async {
+-    final cache = await _localSupport?.dashboardCache(cacheKey: _cacheKey);
++      if (current()) { isLoading = false; notifyListeners(); }
++    }
++  }
++
++  Future<void> _fallbackCache(String message, int? status, {required String cacheKey, required bool Function() current}) async {
++    final cache = await _localSupport?.dashboardCache(cacheKey: cacheKey);
++    if (!current()) return;
+     if (cache != null) {
+       summary = DashboardSummary.fromJson(cache.payload);
+       usingCache = true;
+@@ -221,6 +237,9 @@
+   String get _cacheKey => 'summary:user:${_authService?.currentUser?.iduser ?? 0}';
+ 
+   void clear() {
++    ++_summaryGeneration;
++    _summaryOwnerKey = null;
++    _summaryToken = null;
+     summary = null; errorMessage = null; errorStatusCode = null; isLoading = false; usingCache = false; cacheStale = false; cachedAt = null; notifyListeners();
+   }
+ }
+--- a/lib/services/global_sync_coordinator.dart
++++ b/lib/services/global_sync_coordinator.dart
+@@ -1671,7 +1671,12 @@
+ 
+   Future<void> _pushFinancialItem(GlobalOutboxItem item, StoredSyncCredential credential) async {
+     var reportNotified = false;
++    var claimedEdit = false;
+     try {
++      if (item.entityType == 'SALE_EDIT') {
++        claimedEdit = await _repository.claimSaleEditForSend(item);
++        if (!claimedEdit) return;
++      }
+       // V50: respons POST lama mungkin hilang SETELAH InnoDB COMMIT. Selama
+       // tidak ada prior attempt (edit dibuat offline tetapi belum dikirim),
+       // jangan menambah round-trip. Untuk intent yang pernah dikirim, status
+@@ -1691,7 +1696,7 @@
+           (item.entityType == 'PAYABLE_PAYMENT' && (payload['source_purchase_uuid'] ?? '').toString().isNotEmpty)) {
+         payload = await _repository.resolveLocalFinancialParentPayload(item);
+       }
+-      await _repository.markSending([item.id]);
++      if (item.entityType != 'SALE_EDIT') await _repository.markSending([item.id]);
+       final requiresSecureSecret = _requiresFinancialSecret(item);
+       if (requiresSecureSecret) {
+         final secret = await _secureStorage.readFinancialSyncSecret(item.mutationId);
+@@ -1768,8 +1773,10 @@
+       }
+       lastPushAt = DateTime.now();
+     } on ApiException catch (error) {
++      if (item.entityType == 'SALE_EDIT' && !claimedEdit) rethrow;
+       await _markTransportError([item], error);
+     } catch (error) {
++      if (item.entityType == 'SALE_EDIT' && !claimedEdit) rethrow;
+       await _repository.markPushResult(
+         mutationId: item.mutationId,
+         serverStatus: 'FAILED_RETRYABLE',
+--- a/lib/services/sale_edit_service.dart
++++ b/lib/services/sale_edit_service.dart
+@@ -601,7 +601,12 @@
+         mutationId: mutationId, serverStatus: 'APPLIED',
+         message: 'ACK dipulihkan dari bukti revisi yang sudah COMMIT di server',
+         serverResult: result,
++        requireSaleEditNotSending: true,
+       );
++      final saved = await globalRepository.outboxByMutation(mutationId);
++      if (saved?.status != 'acknowledged') {
++        return 'Status lokal berubah saat pemeriksaan. Periksa kembali antrean revisi; tidak ada pengiriman ulang.';
++      }
+       await sync.refreshHealth();
+       unawaited(sync.wake().catchError((Object _) {}));
+       return 'Revisi sudah diterima server. Status lokal dipulihkan menjadi Tersinkron.';
+--- a/pubspec.yaml
++++ b/pubspec.yaml
+@@ -16,7 +16,7 @@
+ # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
+ # In Windows, build-name is used as the major, minor, and patch parts
+ # of the product and file versions while build-number is used as the build suffix.
+-version: 1.0.64+5838
++version: 1.0.65+5839
+ environment:
+   sdk: ^3.12.2
+ 

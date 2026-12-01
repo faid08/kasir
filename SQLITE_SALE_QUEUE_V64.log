@@ -1,0 +1,35 @@
+PASS pending hold=None foreground=False manual=False
+PASS pending hold=2026-11-29T12:01:00.000 foreground=False manual=False
+PASS pending hold=2026-11-29T12:01:00.000 foreground=True manual=False
+PASS failed_retryable hold=2026-11-29T12:01:00.000 foreground=True manual=False
+PASS failed_retryable hold=2026-11-29T11:59:00.000 foreground=False manual=False
+PASS pending hold=2026-11-29T12:01:00.000 foreground=True manual=False
+PASS sending hold=None foreground=True manual=False
+PASS acknowledged hold=None foreground=True manual=False
+PASS needs_review hold=None foreground=True manual=False
+PASS cancelled hold=None foreground=True manual=False
+PASS needs_review hold=None foreground=False manual=True
+PASS failed_retryable hold=2026-11-29T12:01:00.000 foreground=False manual=True
+PASS sending hold=None foreground=False manual=True
+PASS acknowledged hold=None foreground=False manual=True
+PASS cancelled hold=None foreground=False manual=True
+PASS not SALE CREATE PURCHASE/CREATE
+PASS not SALE CREATE SALE/UPDATE
+PASS changed identity/payload column 1
+PASS changed identity/payload column 2
+PASS changed identity/payload column 3
+PASS changed identity/payload column 4
+PASS changed identity/payload column 5
+PASS two SQLite connections, one winner
+PASS reconnect SALE sending 2026-11-29T11:59:00.000
+PASS reconnect SALE sending 2026-11-29T11:57:00.000
+PASS reconnect SALE sending None
+PASS reconnect PURCHASE sending 2026-11-29T11:59:00.000
+PASS reconnect SALE acknowledged 2026-11-29T11:57:00.000
+PASS manual retry SALE acknowledged
+PASS manual retry SALE sending
+PASS manual retry SALE cancelled
+PASS manual retry SALE needs_review
+PASS manual retry SALE failed_retryable
+PASS manual retry PURCHASE needs_review
+34/34 SQLite scenarios passed
